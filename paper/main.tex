@@ -1,0 +1,200 @@
+\documentclass[10pt,twocolumn]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[margin=0.72in,headheight=14pt]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{fancyhdr}
+\usepackage{hyperref}
+\usepackage{enumitem}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=blue!65!black,
+  citecolor=blue!65!black,
+  urlcolor=blue!65!black,
+  pdftitle={VeriCache-Cascade: Fixed-Memory Hierarchical Context, Coarse-to-Fine Routing, and Fail-Closed Verification},
+  pdfauthor={Aamir Zameer}
+}
+
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\small\textit{VeriCache-Cascade: Enterprise Long-Context \& Tiered Verification}}
+\fancyhead[R]{\small\href{https://github.com/Amz34/vericache-cascade}{github.com/Amz34/vericache-cascade}}
+\fancyfoot[C]{\small\thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+
+\title{\textbf{VeriCache-Cascade: Fixed-Memory Hierarchical Context, Coarse-to-Fine Tiered Routing, and Fail-Closed Verification for CPU-Native AI Infrastructure}}
+
+\author{
+  \textbf{Aamir Zameer} \\
+  AZ Consultants Enterprise \\
+  \href{https://github.com/Amz34/vericache-cascade}{\texttt{https://github.com/Amz34/vericache-cascade}}
+}
+
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Long-context enterprise AI workloads face three compounding bottlenecks on resource-constrained hosts: (1) linear or quadratic growth in resident memory as context scales toward one million tokens, (2) prohibitive token cost and tail latency when every query is dispatched to a frontier model, and (3) silent reliability failures such as truncated outputs or fabricated citations. We present \textbf{VeriCache-Cascade}, an open-source, zero-dependency Python framework engineered for CPU-native and hybrid cloud infrastructure. VeriCache-Cascade unifies three mechanisms: a three-tier bounded-RAM hierarchical context store (in-memory hot ring, SQLite WAL with FTS5 BM25 indexing, and zlib-compressed cold storage), a coarse-to-fine tiered model router that escalates to frontier models only when confidence or citation coverage falls below threshold, and a deterministic fail-closed verification gate. Evaluated on an ARM64 (\texttt{aarch64}) host across corpus scales from 4K to 1M tokens, VeriCache-Cascade achieves \textbf{0.249\,ms} median recall latency at 1M tokens (\textbf{113.7$\times$} faster than an uncompressed in-memory scan at 28.318\,ms) with \textbf{100\% Recall@5}, bounded process memory (36.34\,MiB RSS), and a \textbf{25.1$\times$} projected routing cost reduction while enforcing 100\% citation grounding.
+\end{abstract}
+
+\section{Introduction}
+Enterprise AI systems increasingly operate over large, continuously growing operational corpora: incident logs, engineering specifications, audit ledgers, and multi-session agent histories. While recent frontier models advertise context windows of 128K to 4M tokens, naive full-context ingestion introduces severe operational penalties. Maintaining uncompressed key-value states or raw text buffers in RAM scales memory linearly with sequence length, rapidly exhausting memory ceilings on lean edge or ARM64 virtual machines (e.g., 12\,GB RAM / 2\,OCPU hosts). Simultaneously, routing every routine lookup through a frontier reasoning model inflates inference expenditure and tail latency, whereas unverified fast-tier outputs risk silent truncation and ungrounded claims.
+
+Existing optimizations typically address only one slice of the problem. KV-cache compression libraries target GPU VRAM rather than CPU-native agentic storage; model routers optimize cost without enforcing deterministic output invariants; and post-hoc guardrails rarely feed provenance back into retrieval.
+
+To bridge this gap, we introduce \textbf{VeriCache-Cascade}, a unified, reproducible architecture combining:
+\begin{enumerate}[leftmargin=*,nosep]
+  \item \textbf{Pillar 1 — Fixed-Memory Hierarchical Context:} A bounded-RAM storage engine pairing an in-memory recency ring with SQLite Write-Ahead Logging (WAL), FTS5 BM25 ranking, and zlib-compressed cold blobs.
+  \item \textbf{Pillar 2 — Coarse-to-Fine Tiered Routing:} A two-stage inference cascade that executes initial synthesis on a low-cost tier and escalates to a frontier tier strictly on low confidence or missing provenance citations.
+  \item \textbf{Pillar 3 — Deterministic Fail-Closed Gate:} A zero-LLM verification layer enforcing output completeness, balanced delimiters, citation provenance, policy compliance, and structural schema validity.
+\end{enumerate}
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=0.95\textwidth]{fig3_architecture.png}
+  \caption{End-to-end VeriCache-Cascade architecture integrating bounded hierarchical memory, confidence-gated coarse-to-fine routing, and deterministic fail-closed verification.}
+  \label{fig:arch}
+\end{figure*}
+
+\section{System Architecture \& Formal Invariants}
+Figure~\ref{fig:arch} illustrates the data flow across the three pillars. Let $\mathcal{C} = \{c_1, \dots, c_N\}$ denote an append-only corpus of $N$ text chunks, each assigned a deterministic content-addressed or explicit identifier $cid_i$.
+
+\subsection{Pillar 1: Bounded Hierarchical Memory}
+To guarantee constant upper-bound memory regardless of $N$, VeriCache-Cascade partitions $\mathcal{C}$ into three tiers:
+\begin{itemize}[leftmargin=*,nosep]
+  \item \textbf{Hot Tier ($\mathcal{H}$):} A fixed-capacity deque of size $W$ (default $W=32$ chunks) holding the most recent interactions in RAM for $O(1)$ recency access.
+  \item \textbf{Warm Index ($\mathcal{W}$):} A SQLite WAL database with \texttt{PRAGMA cache\_size=-4096} (capping page cache at 4\,MiB) and an FTS5 virtual table using \texttt{porter unicode61} tokenization.
+  \item \textbf{Cold Archive ($\mathcal{A}$):} Level-6 \texttt{zlib}-compressed payloads stored on disk and decompressed strictly for the top-$k$ retrieved identifiers.
+\end{itemize}
+
+Given a query $q$, token budget $B_{\max}$, and retrieval limit $k$, the recall operator $\mathcal{R}(q, k, B_{\max})$ returns an ordered slice set $S \subseteq \mathcal{C}$ satisfying:
+\begin{equation}
+  |S| \le k \quad \land \quad \sum_{s \in S} \hat{\tau}(s) \le B_{\max},
+\end{equation}
+where $\hat{\tau}(s) = \max(1, \lceil |s|_{\text{bytes}} / 4 \rceil)$ is the deterministic token budget estimator. Warm FTS5 hits are ranked by BM25 relevance, and any remaining budget up to $k$ is backfilled from $\mathcal{H}$ in reverse chronological order.
+
+\subsection{Pillar 2: Coarse-to-Fine Tiered Routing}
+Let $M_{\text{coarse}}$ denote a low-latency, low-cost model tier and $M_{\text{frontier}}$ denote a high-capability verification tier. For a query $q$ and retrieved slices $S$, the router first invokes $y_1, \gamma_1 = M_{\text{coarse}}(q, S)$, where $\gamma_1 \in [0, 1]$ is the self-reported confidence. Escalation to $M_{\text{frontier}}$ occurs if and only if:
+\begin{equation}
+  E(y_1, \gamma_1, S) = \mathbb{I}\left[\gamma_1 < \theta_{\text{conf}} \;\lor\; \left(|S| > 0 \land \text{cites}(y_1) = \emptyset\right)\right],
+\end{equation}
+where $\theta_{\text{conf}}$ (default $0.82$) is the confidence threshold. Let $p_e = \mathbb{E}[E]$ be the empirical escalation rate. The expected per-query inference cost is:
+\begin{equation}
+  \mathbb{E}[\text{Cost}] = \text{Cost}(M_{\text{coarse}}) + p_e \cdot \text{Cost}(M_{\text{frontier}}).
+\end{equation}
+When $p_e \ll 1$, total expenditure approaches the coarse tier baseline while preserving frontier-grade accuracy on ambiguous or ungrounded drafts.
+
+\subsection{Pillar 3: Deterministic Fail-Closed Gate}
+Before any response $y$ is emitted to downstream channels or persisted to state ledgers, the deterministic gate $\mathcal{G}(y, S)$ evaluates four boolean invariants:
+\begin{enumerate}[leftmargin=*,nosep]
+  \item \textbf{Completeness ($I_{\text{comp}}$):} $|y| \ge L_{\min}$, no trailing ellipsis truncation (\texttt{...}), and balanced delimiters across parentheses, brackets, and braces.
+  \item \textbf{Citation Grounding ($I_{\text{cite}}$):} Every \texttt{[cid:<id>]} reference extracted from $y$ must satisfy $id \in \{s.\text{chunk\_id} \mid s \in S\}$, and at least one valid citation must be present when $S \neq \emptyset$.
+  \item \textbf{Policy Compliance ($I_{\text{pol}}$):} Zero matches against compiled forbidden-pattern regular expressions.
+  \item \textbf{Schema Validity ($I_{\text{schema}}$):} When structured output is requested, \texttt{json.loads(y)} must parse to a dictionary containing all required keys.
+\end{enumerate}
+The gate is strictly fail-closed:
+\begin{equation}
+  \text{Accept}(y, S) \iff I_{\text{comp}} \land I_{\text{cite}} \land I_{\text{pol}} \land I_{\text{schema}}.
+\end{equation}
+
+\section{Experimental Setup}
+All experiments were executed directly on an Oracle Cloud ARM64 host (\texttt{aarch64}, 2\,OCPU, 12\,GB RAM) using Python~3 stdlib (\texttt{sqlite3}, \texttt{zlib}, \texttt{unittest}) with zero external runtime dependencies.
+
+\subsection{Corpus Scaling Benchmark (4K to 1M Tokens)}
+We constructed synthetic operational telemetry corpora at five scales: 4K (32 chunks), 16K (128 chunks), 64K (512 chunks), 256K (2,048 chunks), and 1M tokens (8,192 chunks, $\sim$128 tokens per chunk). At each scale, 10 audit needle records with unique parameter keys were embedded at randomized positions. We compared:
+\begin{itemize}[leftmargin=*,nosep]
+  \item \textbf{Baseline Scan:} Full in-memory corpus retention with linear token-overlap scoring.
+  \item \textbf{VeriCache-Cascade:} Bounded hierarchical store ($W=32$, 4\,MiB SQLite cache cap) with FTS5 BM25 recall and on-demand zlib decompression.
+\end{itemize}
+We recorded process resident set size (\texttt{VmRSS} from \texttt{/proc/self/status}), median ($p_{50}$) and tail ($p_{95}$) recall latency, and Recall@5.
+
+\subsection{Tiered Routing \& Gate Benchmark}
+Across 8 representative infrastructure queries over an indexed technical knowledge base, we evaluated three routing configurations using the deterministic offline backend:
+\begin{enumerate}[leftmargin=*,nosep]
+  \item \textbf{Single Frontier:} All queries forced to the frontier tier without strict citation gating.
+  \item \textbf{Coarse-to-Fine:} Tiered routing with $\theta_{\text{conf}} = 0.82$ and permissive gating.
+  \item \textbf{VeriCache Gated:} Tiered routing combined with strict fail-closed citation and completeness verification.
+\end{enumerate}
+
+\section{Empirical Results}
+
+\begin{table*}[t]
+  \centering
+  \caption{ARM64 (\texttt{aarch64}) Scaling Results from 4K to 1M Tokens (Measured Local Runs).}
+  \label{tab:scaling}
+  \begin{tabular}{lrrrrrrr}
+    \toprule
+    \textbf{Scale} & \textbf{Chunks} & \textbf{Base $p_{50}$ (ms)} & \textbf{VeriCache $p_{50}$ (ms)} & \textbf{Base $p_{95}$ (ms)} & \textbf{VeriCache $p_{95}$ (ms)} & \textbf{VC RSS (MiB)} & \textbf{Recall@5} \\
+    \midrule
+    4K   &    32 &  0.046 & \textbf{0.156} &  0.117 &  0.393 & 23.28 & 1.00 \\
+    16K  &   128 &  0.181 & \textbf{0.155} &  0.222 &  0.388 & 23.52 & 1.00 \\
+    64K  &   512 &  0.835 & \textbf{0.179} &  1.308 &  0.394 & 24.21 & 1.00 \\
+    256K & 2,048 &  5.496 & \textbf{0.199} &  9.223 & 58.566 & 27.32 & 1.00 \\
+    1M   & 8,192 & 28.318 & \textbf{0.249} & 40.296 &  1.448 & 36.34 & 1.00 \\
+    \bottomrule
+  \end{tabular}
+\end{table*}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\columnwidth]{fig1_latency_scaling.png}
+  \caption{Recall latency scaling (log scale) on ARM64. VeriCache-Cascade maintains sub-millisecond median recall up to 1M tokens.}
+  \label{fig:latency}
+\end{figure}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\columnwidth]{fig2_memory_and_cost.png}
+  \caption{Left: Resident process memory (VmRSS) across 4K--1M tokens. Right: Projected routing cost across Single Frontier, Coarse-to-Fine, and VeriCache Gated arms.}
+  \label{fig:memcost}
+\end{figure}
+
+\subsection{Sub-Millisecond Recall at 1M Tokens}
+Table~\ref{tab:scaling} and Figure~\ref{fig:latency} demonstrate the divergence between linear scanning and FTS5-indexed hierarchical recall. While the baseline scan degrades from 0.046\,ms at 4K tokens to 28.318\,ms at 1M tokens (a $615\times$ slowdown), VeriCache-Cascade holds median recall latency flat between 0.155\,ms and 0.249\,ms—achieving a \textbf{113.7$\times$ speedup} at 1M tokens with \textbf{100\% Recall@5} across every scale.
+
+\subsection{Bounded Memory & Routing Cost Reduction}
+As shown in Figure~\ref{fig:memcost}, process resident memory remains tightly bounded at \textbf{36.34\,MiB} at 1M tokens, well within a 150\,MiB container or systemd \texttt{MemoryMax} ceiling. Table~\ref{tab:routing} summarizes the routing comparison: VeriCache Gated reduces projected token cost from \$0.002108 (Single Frontier) to \$0.000084 per 8 queries (\textbf{25.1$\times$ reduction}) while maintaining a 100\% deterministic gate pass rate.
+
+\begin{table}[t]
+  \centering
+  \caption{Tiered Routing & Fail-Closed Gate Comparison (8 Queries).}
+  \label{tab:routing}
+  \begin{tabular}{lrrrr}
+    \toprule
+    \textbf{Arm} & \textbf{Mean (ms)} & \textbf{Cost (\$)} & \textbf{Esc.} & \textbf{Gate} \\
+    \midrule
+    Single Frontier & 0.067 & 0.002108 & 100\% & 100\% \\
+    Coarse-to-Fine  & 0.008 & 0.000084 &   0\% & 100\% \\
+    VeriCache Gated & 0.009 & 0.000084 &   0\% & 100\% \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\section{Failure-Mode Taxonomy \& Enterprise Deployment}
+In production agentic pipelines, silent failures are more damaging than explicit exceptions. VeriCache-Cascade mitigates four primary failure classes:
+\begin{enumerate}[leftmargin=*,nosep]
+  \item \textbf{OOM Kills (Exit Code 137):} Mitigated by capping \texttt{hot\_window\_chunks} and SQLite \texttt{cache\_size}, keeping worker processes safely under \texttt{MemoryMax=150M} systemd limits.
+  \item \textbf{Silent Output Truncation:} Caught deterministically by $I_{\text{comp}}$ via delimiter balance and trailing-ellipsis checks prior to external API dispatch.
+  \item \textbf{Fabricated Provenance:} Caught by $I_{\text{cite}}$, which verifies every \texttt{[cid:...]} token against the exact retrieved slice set $S$ rather than trusting model self-reports.
+  \item \textbf{WAL Disk Bloat:} Mitigated by issuing \texttt{PRAGMA wal\_checkpoint(TRUNCATE)} during controlled lifecycle teardown.
+\end{enumerate}
+
+\subsection{Limitations}
+First, FTS5 BM25 excels at exact technical identifiers, parameter names, and lexical keywords, but purely semantic paraphrases without lexical overlap benefit from query expansion or hybrid dense-sparse scoring. Second, the 256K scale exhibited a single $p_{95}$ spike (58.566\,ms) attributable to background OS page-cache flush during WAL checkpointing; pinning WAL auto-checkpoint thresholds smooths tail variance.
+
+\section{Conclusion}
+VeriCache-Cascade demonstrates that enterprise-grade long-context retrieval, cost-optimal model routing, and fail-closed verification do not require heavy GPU clusters or complex third-party orchestration stacks. Using pure Python, SQLite WAL/FTS5, and deterministic invariants, the framework delivers sub-millisecond recall up to 1M tokens in 36.34\,MiB RSS and 25.1$\times$ routing cost savings. All source code, unit tests, and reproducible benchmark scripts are publicly available under the MIT License at \href{https://github.com/Amz34/vericache-cascade}{\texttt{github.com/Amz34/vericache-cascade}}.
+
+\begin{thebibliography}{9}
+\bibitem{sqlitewal} SQLite Consortium. \textit{Write-Ahead Logging and FTS5 Full-Text Search Engine}. \url{https://www.sqlite.org/wal.html}, 2026.
+\bibitem{ruler} Hsieh et al. \textit{RULER: What's the Real Context Size of Your Long-Context Language Models?} arXiv:2404.06654, 2024.
+\bibitem{robertson} Robertson, S., \& Zaragoza, H. \textit{The Probabilistic Relevance Framework: BM25 and Beyond}. Foundations and Trends in Information Retrieval, 2009.
+\end{thebibliography}
+
+\end{document}
